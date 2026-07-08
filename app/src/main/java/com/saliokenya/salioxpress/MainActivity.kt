@@ -11,8 +11,11 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.format.DateUtils
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -21,13 +24,18 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
 
     private lateinit var prefs: Prefs
-    private val permissionRequest = 41
+    private val reqSms = 41
+    private val reqNotif = 42
+    private val reqPhone = 43
 
     private lateinit var status: TextView
     private lateinit var toggle: Switch
     private lateinit var urlField: EditText
     private lateinit var keyField: EditText
     private lateinit var sendersField: EditText
+    private lateinit var simGroup: RadioGroup
+    private lateinit var simPermissionBtn: Button
+    private lateinit var simHint: TextView
     private lateinit var logView: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,6 +48,9 @@ class MainActivity : Activity() {
         urlField = findViewById(R.id.url)
         keyField = findViewById(R.id.key)
         sendersField = findViewById(R.id.senders)
+        simGroup = findViewById(R.id.sim_group)
+        simPermissionBtn = findViewById(R.id.sim_permission)
+        simHint = findViewById(R.id.sim_hint)
         logView = findViewById(R.id.log)
 
         urlField.setText(prefs.url)
@@ -49,11 +60,14 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.save).setOnClickListener { save(); toast("Saved.") }
         findViewById<Button>(R.id.test).setOnClickListener { save(); sendTest() }
         findViewById<Button>(R.id.battery).setOnClickListener { requestBatteryExemption() }
+        simPermissionBtn.setOnClickListener {
+            requestPermissions(arrayOf(android.Manifest.permission.READ_PHONE_STATE), reqPhone)
+        }
 
         toggle.setOnCheckedChangeListener { _, on ->
             if (on && !hasSmsPermission()) {
                 toggle.isChecked = false
-                explainAndRequestPermission()
+                explainAndRequestSms()
                 return@setOnCheckedChangeListener
             }
             if (on && prefs.apiKey.isBlank() && keyField.text.isBlank()) {
@@ -126,10 +140,57 @@ class MainActivity : Activity() {
         }
     }
 
+    /* ------------------------------------------------------------ SIM picker */
+
+    private fun renderSims() {
+        simGroup.setOnCheckedChangeListener(null)
+        simGroup.removeAllViews()
+
+        val chosen = prefs.simSlot
+        addSimOption(getString(R.string.sim_all), slot = -1, checked = chosen < 0)
+
+        if (SimInfo.hasPhonePermission(this)) {
+            simPermissionBtn.visibility = View.GONE
+            val sims = SimInfo.activeSims(this)
+            for (sim in sims) addSimOption(sim.label, sim.slot, checked = chosen == sim.slot)
+            simHint.text = when {
+                sims.size <= 1 -> "This phone has one SIM — all payments are recorded."
+                chosen < 0 -> "Tip: pick one SIM to record only its M-PESA messages."
+                sims.none { it.slot == chosen } -> "⚠ The chosen SIM isn't present now — recording from all SIMs until it returns."
+                else -> "Recording only the SIM ticked above."
+            }
+        } else {
+            simPermissionBtn.visibility = View.VISIBLE
+            simHint.text = "Recording from all SIMs. To record from just one, allow phone access."
+        }
+
+        simGroup.setOnCheckedChangeListener { group, checkedId ->
+            val btn = group.findViewById<RadioButton>(checkedId) ?: return@setOnCheckedChangeListener
+            val slot = (btn.tag as? Int) ?: -1
+            prefs.simSlot = slot
+            toast(if (slot < 0) "Recording from all SIMs." else "Recording from ${btn.text}.")
+        }
+    }
+
+    private fun addSimOption(text: String, slot: Int, checked: Boolean) {
+        val rb = RadioButton(this)
+        rb.id = View.generateViewId()
+        rb.text = text
+        rb.tag = slot
+        rb.textSize = 15f
+        rb.setPadding(rb.paddingLeft, dp(6), rb.paddingRight, dp(6))
+        rb.isChecked = checked
+        simGroup.addView(rb)
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    /* ---------------------------------------------------------- Permissions */
+
     private fun hasSmsPermission(): Boolean =
         checkSelfPermission(android.Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
 
-    private fun explainAndRequestPermission() {
+    private fun explainAndRequestSms() {
         AlertDialog.Builder(this)
             .setTitle("SMS permission")
             .setMessage(
@@ -138,7 +199,7 @@ class MainActivity : Activity() {
                 "Messages from any other sender are ignored completely — never read, stored or sent."
             )
             .setPositiveButton("Continue") { _, _ ->
-                requestPermissions(arrayOf(android.Manifest.permission.RECEIVE_SMS), permissionRequest)
+                requestPermissions(arrayOf(android.Manifest.permission.RECEIVE_SMS), reqSms)
             }
             .setNegativeButton("Not now", null)
             .show()
@@ -146,15 +207,20 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        if (code == permissionRequest && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            toggle.isChecked = true
+        val granted = results.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        when (code) {
+            reqSms -> if (granted) toggle.isChecked = true
+            reqPhone -> {
+                if (!granted) toast("Without phone access, all SIMs are recorded.")
+                renderSims()
+            }
         }
     }
 
     private fun maybeAskNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 42)
+        ) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), reqNotif)
     }
 
     private fun requestBatteryExemption() {
@@ -163,17 +229,22 @@ class MainActivity : Activity() {
         startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
     }
 
+    /* --------------------------------------------------------------- Status */
+
     private fun refresh() {
         toggle.isChecked = prefs.enabled && hasSmsPermission()
         val state = when {
             prefs.authFailed -> "⚠ Paused — the server rejected your API key. Copy a fresh one from saliokenya.com."
             !prefs.enabled -> "Forwarding is OFF."
             !hasSmsPermission() -> "⚠ SMS permission missing — tap the switch to grant it."
-            else -> "Forwarding is ON."
+            else -> "✓ Forwarding is ON."
         }
         val last = if (prefs.lastForwardedAt > 0)
             DateUtils.getRelativeTimeSpanString(prefs.lastForwardedAt).toString() else "never"
         status.text = "$state\nPayments forwarded: ${prefs.forwardedCount} · last: $last"
+
+        renderSims()
+
         val lines = prefs.logLines()
         logView.text = if (lines.isEmpty()) "No activity yet." else lines.joinToString("\n")
     }

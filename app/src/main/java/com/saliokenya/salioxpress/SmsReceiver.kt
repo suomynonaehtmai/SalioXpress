@@ -20,6 +20,9 @@ class SmsReceiver : BroadcastReceiver() {
         val sender = parts.first().displayOriginatingAddress ?: return
         if (!prefs.senderMatches(sender)) return
 
+        // Honour the user's chosen SIM, if any.
+        if (!prefs.simAllowed(context, SimInfo.subIdFromIntent(intent))) return
+
         // Multipart messages arrive as segments of one body — reassemble in order.
         val body = parts.joinToString("") { it.messageBody ?: "" }
         if (body.isBlank()) return

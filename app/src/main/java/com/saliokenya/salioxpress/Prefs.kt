@@ -42,6 +42,24 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("auth_failed", false)
         set(v) = sp.edit().putBoolean("auth_failed", v).apply()
 
+    /** Which SIM slot to forward from: -1 = all SIMs (default), else slot index. */
+    var simSlot: Int
+        get() = sp.getInt("sim_slot", -1)
+        set(v) = sp.edit().putInt("sim_slot", v).apply()
+
+    /**
+     * Whether a message that arrived on [subId] should be forwarded, given the
+     * chosen SIM. If a specific SIM is chosen but the slot can't be resolved
+     * (e.g. phone permission revoked), we forward rather than risk losing a
+     * real payment.
+     */
+    fun simAllowed(context: Context, subId: Int): Boolean {
+        val chosen = simSlot
+        if (chosen < 0) return true
+        val slot = SimInfo.slotForSubId(context, subId)
+        return slot < 0 || slot == chosen
+    }
+
     val forwardedCount: Int get() = sp.getInt("count", 0)
     val lastForwardedAt: Long get() = sp.getLong("last_at", 0L)
 
