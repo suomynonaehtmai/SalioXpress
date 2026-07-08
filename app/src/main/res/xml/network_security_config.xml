@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Many budget Android phones ship with an outdated system CA store that lacks
+  newer Let's Encrypt roots, causing "Trust anchor for certification path not
+  found" when reaching saliokenya.com. We additionally trust bundled copies of
+  the roots that anchor our server's chain, so the app works regardless of the
+  device's trust store. System CAs remain trusted too (for self-hosted URLs).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/salio_trust" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
