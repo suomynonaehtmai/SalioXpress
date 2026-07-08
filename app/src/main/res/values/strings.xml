@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">SalioXpress</string>
+    <string name="tagline">Forwards your payment SMS to Salio Kenya — automatically.</string>
+    <string name="forwarding_on">Forward payment SMS</string>
+    <string name="label_url">Webhook URL</string>
+    <string name="label_key">API key</string>
+    <string name="key_hint">Paste from saliokenya.com → Import → Automatic import</string>
+    <string name="save">Save</string>
+    <string name="send_test">Send test</string>
+    <string name="battery">Allow running in background</string>
+    <string name="label_senders">Forward messages from (comma-separated)</string>
+    <string name="label_log">Recent activity</string>
+    <string name="privacy_note">Privacy: only messages from the senders listed above are forwarded, straight to your own Salio Kenya account. Nothing else is read, stored or shared. No ads, no tracking. Free forever.</string>
+</resources>

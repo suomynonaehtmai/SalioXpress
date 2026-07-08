@@ -1,0 +1,40 @@
+# Builds and publishes a signed APK when a v* tag is pushed.
+# Requires repo secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+# (base64 of the same salioxpress.jks used for the first release — signatures
+# must match or users cannot update without reinstalling).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Decode keystore
+        run: echo "$KEYSTORE_BASE64" | base64 -d > salioxpress.jks
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      - name: Build signed release
+        run: |
+          cat > keystore.properties << EOF
+          KEYSTORE_FILE=salioxpress.jks
+          KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS=${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}
+          EOF
+          gradle assembleRelease
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk SalioXpress.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SalioXpress.apk
+          generate_release_notes: true

@@ -1,0 +1,21 @@
+# Build outputs
+build/
+app/build/
+.gradle/
+.kotlin/
+
+# Local machine config — never commit
+local.properties
+keystore.properties
+*.jks
+*.keystore
+
+# IDE
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Built APK copies (published via GitHub Releases instead)
+/SalioXpress.apk
