@@ -25,9 +25,68 @@ class Prefs(context: Context) {
         get() = sp.getString("url", DEFAULT_URL) ?: DEFAULT_URL
         set(v) = sp.edit().putString("url", v.trim()).apply()
 
+    /** Origin the app talks to, derived from the webhook the user is pointed at. */
+    val baseUrl: String
+        get() = url.substringBeforeLast('/', "").ifBlank { "https://saliokenya.com" }
+
+    /* ------------------------------------------------------------- Session */
+
+    var businessName: String
+        get() = sp.getString("biz", "") ?: ""
+        set(v) = sp.edit().putString("biz", v).apply()
+
+    var accountEmail: String
+        get() = sp.getString("email", "") ?: ""
+        set(v) = sp.edit().putString("email", v).apply()
+
+    var categoryLabel: String
+        get() = sp.getString("cat_label", "") ?: ""
+        set(v) = sp.edit().putString("cat_label", v).apply()
+
+    /** What this business calls the people who pay it — Tenants, Members, … */
+    var termMany: String
+        get() = sp.getString("term_many", "Customers") ?: "Customers"
+        set(v) = sp.edit().putString("term_many", v).apply()
+
+    var subscriptionState: String
+        get() = sp.getString("sub_state", "") ?: ""
+        set(v) = sp.edit().putString("sub_state", v).apply()
+
+    var subscriptionDaysLeft: Int
+        get() = sp.getInt("sub_days", -1)
+        set(v) = sp.edit().putInt("sub_days", v).apply()
+
+    /**
+     * Signed in once the account is known and a forwarding key is held. Devices
+     * paired the old way (deep link or pasted key) have a key but no email —
+     * they keep working, and are treated as signed in so an upgrade never locks
+     * anyone out of a forwarder that was already running.
+     */
+    val signedIn: Boolean get() = apiKey.isNotBlank()
+
+    fun signOut() {
+        sp.edit()
+            .remove("key").remove("app_token").remove("biz").remove("email").remove("cat_label")
+            .remove("term_many").remove("sub_state").remove("sub_days")
+            .putBoolean("enabled", false)
+            .apply()
+    }
+
+    /** Authorises posting an SMS inbound, and nothing else. */
     var apiKey: String
         get() = sp.getString("key", "") ?: ""
         set(v) = sp.edit().putString("key", v.trim()).apply()
+
+    /**
+     * Reads the account: dashboard and payments. Deliberately separate from
+     * [apiKey] — the server refuses each where the other belongs, so a device
+     * that only forwards never gains the ability to read the books.
+     * Blank on devices paired the old way, which is why the money section
+     * degrades to a prompt rather than an error.
+     */
+    var appToken: String
+        get() = sp.getString("app_token", "") ?: ""
+        set(v) = sp.edit().putString("app_token", v.trim()).apply()
 
     var enabled: Boolean
         get() = sp.getBoolean("enabled", false)

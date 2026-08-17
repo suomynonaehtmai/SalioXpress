@@ -1,6 +1,5 @@
 package com.saliokenya.salioxpress
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
@@ -11,123 +10,289 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.format.DateUtils
-import android.view.View
-import android.widget.Button
-import android.widget.EditText
-import android.widget.RadioButton
-import android.widget.RadioGroup
-import android.widget.Switch
-import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.saliokenya.salioxpress.ui.HomeScreen
+import com.saliokenya.salioxpress.ui.HomeState
+import com.saliokenya.salioxpress.ui.LoginScreen
+import com.saliokenya.salioxpress.ui.PaymentsScreen
+import com.saliokenya.salioxpress.ui.PaymentsState
+import com.saliokenya.salioxpress.ui.SalioTheme
+import com.saliokenya.salioxpress.ui.SimOption
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     private lateinit var prefs: Prefs
-    private val reqSms = 41
-    private val reqNotif = 42
-    private val reqPhone = 43
 
-    private lateinit var status: TextView
-    private lateinit var toggle: Switch
-    private lateinit var urlField: EditText
-    private lateinit var keyField: EditText
-    private lateinit var sendersField: EditText
-    private lateinit var simGroup: RadioGroup
-    private lateinit var simPermissionBtn: Button
-    private lateinit var simHint: TextView
-    private lateinit var logView: TextView
+    private var signedIn by mutableStateOf(false)
+    private var busy by mutableStateOf(false)
+    private var loginError by mutableStateOf<String?>(null)
+    private var home by mutableStateOf<HomeState?>(null)
+
+    /** Which screen is showing. Deliberately not a nav library: two screens. */
+    private var showPayments by mutableStateOf(false)
+    private var payments by mutableStateOf(PaymentsState())
+
+    // Dashboard figures live here rather than in Prefs: they are a cache of the
+    // server's answer, and stale money on screen is worse than none.
+    private var tiles by mutableStateOf<List<Api.Tile>>(emptyList())
+    private var recent by mutableStateOf<List<Api.Payment>>(emptyList())
+    private var summaryLoading by mutableStateOf(false)
+    private var summaryError by mutableStateOf<String?>(null)
+
+    private val askSms = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) setForwarding(true) else toast("Without this, payments cannot be recorded.")
+        refresh()
+    }
+    private val askPhone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) toast("Without phone access, all SIMs are recorded.")
+        refresh()
+    }
+    private val askNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
         prefs = Prefs(this)
-
-        status = findViewById(R.id.status)
-        toggle = findViewById(R.id.toggle)
-        urlField = findViewById(R.id.url)
-        keyField = findViewById(R.id.key)
-        sendersField = findViewById(R.id.senders)
-        simGroup = findViewById(R.id.sim_group)
-        simPermissionBtn = findViewById(R.id.sim_permission)
-        simHint = findViewById(R.id.sim_hint)
-        logView = findViewById(R.id.log)
-
-        urlField.setText(prefs.url)
-        keyField.setText(prefs.apiKey)
-        sendersField.setText(prefs.senders)
-
-        findViewById<Button>(R.id.save).setOnClickListener { save(); toast("Saved.") }
-        findViewById<Button>(R.id.test).setOnClickListener { save(); sendTest() }
-        findViewById<Button>(R.id.battery).setOnClickListener { requestBatteryExemption() }
-        simPermissionBtn.setOnClickListener {
-            requestPermissions(arrayOf(android.Manifest.permission.READ_PHONE_STATE), reqPhone)
-        }
-
-        toggle.setOnCheckedChangeListener { _, on ->
-            if (on && !hasSmsPermission()) {
-                toggle.isChecked = false
-                explainAndRequestSms()
-                return@setOnCheckedChangeListener
-            }
-            if (on && prefs.apiKey.isBlank() && keyField.text.isBlank()) {
-                toggle.isChecked = false
-                toast("Paste your API key first — copy it from saliokenya.com → Import → Automatic import.")
-                return@setOnCheckedChangeListener
-            }
-            save()
-            prefs.enabled = on
-            refresh()
-        }
-
+        signedIn = prefs.signedIn
         handlePairingLink(intent)
-        maybeAskNotificationPermission()
+
+        setContent {
+            SalioTheme {
+                val state = home
+                if (signedIn && state != null && showPayments) {
+                    PaymentsScreen(
+                        s = payments,
+                        onBack = { showPayments = false },
+                        onRetry = { loadPayments(1, payments.unmatchedOnly) },
+                        onLoadMore = { loadPayments(payments.page + 1, payments.unmatchedOnly) },
+                        onFilter = { only -> loadPayments(1, only) },
+                    )
+                } else if (signedIn && state != null) {
+                    HomeScreen(
+                        s = state,
+                        onToggle = ::setForwarding,
+                        onGrantSms = ::explainAndRequestSms,
+                        onGrantPhone = { askPhone.launch(android.Manifest.permission.READ_PHONE_STATE) },
+                        onChooseSim = { slot -> prefs.simSlot = slot; refresh() },
+                        onAllowBattery = ::requestBatteryExemption,
+                        onSendTest = ::sendTest,
+                        onSignOut = ::signOut,
+                        onOpenPayments = {
+                            showPayments = true
+                            if (payments.payments.isEmpty()) loadPayments(1, false)
+                        },
+                        onRetrySummary = ::loadSummary,
+                    )
+                } else {
+                    LoginScreen(
+                        busy = busy,
+                        error = loginError,
+                        onSignIn = ::signIn,
+                        onOpenRegister = {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(prefs.baseUrl + "/register.php")))
+                        },
+                    )
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) askNotif.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handlePairingLink(intent)
+        refresh()
+    }
+
+    /** Back from Payments returns to Home rather than leaving the app. */
+    @Deprecated("Fine for two screens; revisit if navigation grows")
+    override fun onBackPressed() {
+        if (showPayments) showPayments = false else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     override fun onResume() {
         super.onResume()
         refresh()
+        // Coming back to the app is exactly when the figures are most likely to
+        // be stale — a payment may have arrived while it was in the background.
+        if (signedIn && !summaryLoading) loadSummary()
     }
 
-    /** salioxpress://pair?key=…&url=… — one tap from saliokenya.com. */
+    /* ------------------------------------------------------------- Sign in */
+
+    private fun signIn(email: String, password: String) {
+        busy = true
+        loginError = null
+        thread {
+            when (val r = Api.login(prefs.baseUrl, email, password)) {
+                is Api.Outcome.Ok -> {
+                    val a = r.value
+                    prefs.apiKey = a.apiKey
+                    prefs.appToken = a.appToken
+                    if (a.inboundUrl.isNotBlank()) prefs.url = a.inboundUrl
+                    prefs.businessName = a.businessName
+                    prefs.accountEmail = a.email
+                    prefs.categoryLabel = a.categoryLabel
+                    prefs.termMany = a.termMany
+                    prefs.subscriptionState = a.subscriptionState
+                    prefs.subscriptionDaysLeft = a.subscriptionDaysLeft
+                    prefs.authFailed = false
+                    runOnUiThread {
+                        busy = false
+                        signedIn = true
+                        refresh()
+                        // Signing in is only half the job: nothing is recorded
+                        // until SMS access is granted, so ask straight away
+                        // rather than leaving them on a switch they must find.
+                        if (!hasSmsPermission()) explainAndRequestSms() else setForwarding(true)
+                        loadSummary()
+                    }
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    busy = false
+                    loginError = r.message
+                }
+            }
+        }
+    }
+
+    private fun signOut() {
+        prefs.signOut()
+        signedIn = false
+        loginError = null
+        showPayments = false
+        payments = PaymentsState()
+        tiles = emptyList()
+        recent = emptyList()
+        summaryError = null
+        refresh()
+    }
+
+    /* ------------------------------------------------------- Money from web */
+
+    /**
+     * A rejected token means the account was signed out elsewhere, or its
+     * access was revoked. Saying "please sign in again" and clearing the
+     * session beats leaving someone staring at a dashboard that will never
+     * load.
+     */
+    private fun handleAuthLoss(failed: Api.Outcome.Failed): Boolean {
+        if (failed.code != 401) return false
+        runOnUiThread {
+            prefs.signOut()
+            signedIn = false
+            loginError = failed.message
+            showPayments = false
+        }
+        return true
+    }
+
+    private fun loadSummary() {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        summaryLoading = true
+        summaryError = null
+        refresh()
+        thread {
+            when (val r = Api.summary(prefs.baseUrl, token)) {
+                is Api.Outcome.Ok -> runOnUiThread {
+                    tiles = r.value.tiles
+                    recent = r.value.recent
+                    // The website is the authority on these, so let its answer
+                    // correct whatever the app last stored.
+                    prefs.businessName = r.value.businessName
+                    prefs.categoryLabel = r.value.categoryLabel
+                    prefs.subscriptionState = r.value.subscriptionState
+                    summaryLoading = false
+                    refresh()
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    summaryLoading = false
+                    if (!handleAuthLoss(r)) summaryError = r.message
+                    refresh()
+                }
+            }
+        }
+    }
+
+    private fun loadPayments(page: Int, unmatchedOnly: Boolean) {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        val first = page <= 1
+        payments = payments.copy(
+            loading = first,
+            loadingMore = !first,
+            error = null,
+            unmatchedOnly = unmatchedOnly,
+            // Switching filter must not leave the previous filter's rows on
+            // screen while the new ones load.
+            payments = if (first) emptyList() else payments.payments,
+        )
+        thread {
+            when (val r = Api.transactions(prefs.baseUrl, token, page, unmatchedOnly)) {
+                is Api.Outcome.Ok -> runOnUiThread {
+                    val p = r.value
+                    payments = payments.copy(
+                        payments = if (first) p.payments else payments.payments + p.payments,
+                        page = p.page,
+                        total = p.total,
+                        hasMore = p.hasMore,
+                        matching = p.matching,
+                        termOne = p.termOne,
+                        loading = false,
+                        loadingMore = false,
+                        error = null,
+                    )
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    payments = payments.copy(loading = false, loadingMore = false, error = r.message)
+                    handleAuthLoss(r)
+                }
+            }
+        }
+    }
+
+    /** salioxpress://pair?key=…&url=… — still honoured, for links already out there. */
     private fun handlePairingLink(intent: Intent?) {
         val data: Uri = intent?.data ?: return
         if (data.scheme != "salioxpress" || data.host != "pair") return
-        data.getQueryParameter("key")?.takeIf { it.isNotBlank() }?.let {
-            prefs.apiKey = it.trim()
-            keyField.setText(prefs.apiKey)
-        }
-        data.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let {
-            prefs.url = it.trim()
-            urlField.setText(prefs.url)
-        }
-        toast("Paired with Salio Kenya ✓ — now turn forwarding on.")
+        data.getQueryParameter("key")?.takeIf { it.isNotBlank() }?.let { prefs.apiKey = it.trim() }
+        data.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let { prefs.url = it.trim() }
+        signedIn = prefs.signedIn
+        toast("Paired ✓ — now turn recording on.")
     }
 
-    private fun save() {
-        prefs.url = urlField.text.toString().ifBlank { Prefs.DEFAULT_URL }
-        prefs.apiKey = keyField.text.toString()
-        prefs.senders = sendersField.text.toString().ifBlank { Prefs.DEFAULT_SENDERS }
+    /* ---------------------------------------------------------- Forwarding */
+
+    private fun setForwarding(on: Boolean) {
+        if (on && !hasSmsPermission()) { explainAndRequestSms(); return }
+        prefs.enabled = on
+        refresh()
     }
 
     private fun sendTest() {
-        if (prefs.apiKey.isBlank()) { toast("Paste your API key first."); return }
+        if (prefs.apiKey.isBlank()) { toast("Sign in first."); return }
         toast("Sending test…")
         thread {
-            val msg = "SXTEST0001 Confirmed. You have received Ksh1.00 from SALIOXPRESS TEST 254700000000 " +
-                      "on 1/1/26 at 10:00 AM. (Test message from the SalioXpress app.)"
+            val msg = "SXTEST0001 Confirmed. You have received Ksh1.00 from SALIO TEST 254700000000 " +
+                      "on 1/1/26 at 10:00 AM. (Test message from the Salio Smart Grow app.)"
             val result = try {
                 val (code, body) = ForwardWorker.post(prefs.url, prefs.apiKey, msg)
                 if (code in 200..299) prefs.authFailed = false
-                "HTTP $code\n$body\n\n" + when {
-                    code in 200..299 -> "Success! Check saliokenya.com → Transactions. (A repeat test shows as duplicate — that is correct.)"
-                    code == 401 -> "The API key was not accepted. Copy it again from saliokenya.com."
-                    else -> "Something went wrong — check the URL and your internet connection."
+                when {
+                    code in 200..299 -> "Success — check Transactions on the website. " +
+                                        "(Running the test twice shows as a duplicate, which is correct.)"
+                    code == 401 -> "This device was not accepted. Sign out and sign in again."
+                    else -> "Something went wrong (HTTP $code).\n$body"
                 }
             } catch (e: Exception) {
                 "Could not reach the server: ${e.message}"
@@ -140,113 +305,79 @@ class MainActivity : Activity() {
         }
     }
 
-    /* ------------------------------------------------------------ SIM picker */
-
-    private fun renderSims() {
-        simGroup.setOnCheckedChangeListener(null)
-        simGroup.removeAllViews()
-
-        val chosen = prefs.simSlot
-        addSimOption(getString(R.string.sim_all), slot = -1, checked = chosen < 0)
-
-        if (SimInfo.hasPhonePermission(this)) {
-            simPermissionBtn.visibility = View.GONE
-            val sims = SimInfo.activeSims(this)
-            for (sim in sims) addSimOption(sim.label, sim.slot, checked = chosen == sim.slot)
-            simHint.text = when {
-                sims.size <= 1 -> "This phone has one SIM — all payments are recorded."
-                chosen < 0 -> "Tip: pick one SIM to record only its M-PESA messages."
-                sims.none { it.slot == chosen } -> "⚠ The chosen SIM isn't present now — recording from all SIMs until it returns."
-                else -> "Recording only the SIM ticked above."
-            }
-        } else {
-            simPermissionBtn.visibility = View.VISIBLE
-            simHint.text = "Recording from all SIMs. To record from just one, allow phone access."
-        }
-
-        simGroup.setOnCheckedChangeListener { group, checkedId ->
-            val btn = group.findViewById<RadioButton>(checkedId) ?: return@setOnCheckedChangeListener
-            val slot = (btn.tag as? Int) ?: -1
-            prefs.simSlot = slot
-            toast(if (slot < 0) "Recording from all SIMs." else "Recording from ${btn.text}.")
-        }
-    }
-
-    private fun addSimOption(text: String, slot: Int, checked: Boolean) {
-        val rb = RadioButton(this)
-        rb.id = View.generateViewId()
-        rb.text = text
-        rb.tag = slot
-        rb.textSize = 15f
-        rb.setPadding(rb.paddingLeft, dp(6), rb.paddingRight, dp(6))
-        rb.isChecked = checked
-        simGroup.addView(rb)
-    }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-    /* ---------------------------------------------------------- Permissions */
+    /* --------------------------------------------------------- Permissions */
 
     private fun hasSmsPermission(): Boolean =
         checkSelfPermission(android.Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
 
     private fun explainAndRequestSms() {
         AlertDialog.Builder(this)
-            .setTitle("SMS permission")
+            .setTitle("Permission to read messages")
             .setMessage(
-                "SalioXpress needs permission to see incoming SMS so it can forward your " +
-                "payment confirmations (M-PESA and bank alerts) to Salio Kenya.\n\n" +
-                "Messages from any other sender are ignored completely — never read, stored or sent."
+                "Salio Smart Grow needs to see incoming SMS so it can record your payment " +
+                "confirmations — M-PESA and bank alerts.\n\n" +
+                "Messages from anyone else are ignored completely: never read, stored or sent."
             )
             .setPositiveButton("Continue") { _, _ ->
-                requestPermissions(arrayOf(android.Manifest.permission.RECEIVE_SMS), reqSms)
+                askSms.launch(android.Manifest.permission.RECEIVE_SMS)
             }
             .setNegativeButton("Not now", null)
             .show()
     }
 
-    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, perms, results)
-        val granted = results.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        when (code) {
-            reqSms -> if (granted) toggle.isChecked = true
-            reqPhone -> {
-                if (!granted) toast("Without phone access, all SIMs are recorded.")
-                renderSims()
-            }
-        }
-    }
-
-    private fun maybeAskNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), reqNotif)
+    private fun batteryExempt(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun requestBatteryExemption() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (pm.isIgnoringBatteryOptimizations(packageName)) { toast("Already allowed — you're all set."); return }
+        if (batteryExempt()) { toast("Already allowed — you're all set."); return }
         startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
     }
 
-    /* --------------------------------------------------------------- Status */
+    /* -------------------------------------------------------------- State */
 
     private fun refresh() {
-        toggle.isChecked = prefs.enabled && hasSmsPermission()
-        val state = when {
-            prefs.authFailed -> "⚠ Paused — the server rejected your API key. Copy a fresh one from saliokenya.com."
-            !prefs.enabled -> "Forwarding is OFF."
-            !hasSmsPermission() -> "⚠ SMS permission missing — tap the switch to grant it."
-            else -> "✓ Forwarding is ON."
+        signedIn = prefs.signedIn
+        val canChooseSim = SimInfo.hasPhonePermission(this)
+        val sims = if (canChooseSim) SimInfo.activeSims(this) else emptyList()
+        val chosen = prefs.simSlot
+
+        val options = buildList {
+            add(SimOption(getString(R.string.sim_all), -1))
+            sims.forEach { add(SimOption(it.label, it.slot)) }
         }
-        val last = if (prefs.lastForwardedAt > 0)
-            DateUtils.getRelativeTimeSpanString(prefs.lastForwardedAt).toString() else "never"
-        status.text = "$state\nPayments forwarded: ${prefs.forwardedCount} · last: $last"
+        val hint = when {
+            !canChooseSim -> "Recording from all SIMs. To record just one, allow phone access."
+            sims.size <= 1 -> "This phone has one SIM — all payments are recorded."
+            chosen < 0 -> "Tip: pick one SIM to record only its M-PESA messages."
+            sims.none { it.slot == chosen } ->
+                "⚠ The chosen SIM isn't in the phone now — recording from all SIMs until it returns."
+            else -> "Recording only the SIM ticked above."
+        }
 
-        renderSims()
-
-        val lines = prefs.logLines()
-        logView.text = if (lines.isEmpty()) "No activity yet." else lines.joinToString("\n")
+        home = HomeState(
+            businessName = prefs.businessName,
+            categoryLabel = prefs.categoryLabel,
+            forwardingOn = prefs.enabled && hasSmsPermission(),
+            hasSmsPermission = hasSmsPermission(),
+            authFailed = prefs.authFailed,
+            batteryExempt = batteryExempt(),
+            forwardedCount = prefs.forwardedCount,
+            lastForwarded = if (prefs.lastForwardedAt > 0)
+                DateUtils.getRelativeTimeSpanString(prefs.lastForwardedAt).toString() else "never",
+            canChooseSim = canChooseSim,
+            simOptions = options,
+            chosenSlot = chosen,
+            simHint = hint,
+            log = prefs.logLines(),
+            subscriptionState = prefs.subscriptionState,
+            subscriptionDaysLeft = prefs.subscriptionDaysLeft,
+            tiles = tiles,
+            recent = recent,
+            summaryLoading = summaryLoading,
+            summaryError = summaryError,
+        )
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
