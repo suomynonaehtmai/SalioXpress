@@ -20,8 +20,12 @@ import androidx.compose.runtime.setValue
 import com.saliokenya.salioxpress.ui.HomeScreen
 import com.saliokenya.salioxpress.ui.HomeState
 import com.saliokenya.salioxpress.ui.LoginScreen
+import com.saliokenya.salioxpress.ui.BillingScreen
+import com.saliokenya.salioxpress.ui.BillingState
 import com.saliokenya.salioxpress.ui.PaymentsScreen
 import com.saliokenya.salioxpress.ui.PaymentsState
+import com.saliokenya.salioxpress.ui.PeopleScreen
+import com.saliokenya.salioxpress.ui.PeopleState
 import com.saliokenya.salioxpress.ui.SalioTheme
 import com.saliokenya.salioxpress.ui.SimOption
 import kotlin.concurrent.thread
@@ -35,9 +39,15 @@ class MainActivity : ComponentActivity() {
     private var loginError by mutableStateOf<String?>(null)
     private var home by mutableStateOf<HomeState?>(null)
 
-    /** Which screen is showing. Deliberately not a nav library: two screens. */
-    private var showPayments by mutableStateOf(false)
+    /** Which screen is showing. A handful of screens; a nav library would be
+     *  more machinery than the problem needs. */
+    private enum class Screen { HOME, PAYMENTS, PEOPLE, BILLING }
+    private var screen by mutableStateOf(Screen.HOME)
+
     private var payments by mutableStateOf(PaymentsState())
+    private var people by mutableStateOf(PeopleState())
+    private var billing by mutableStateOf(BillingState())
+    private var watchId: Int? = null
 
     // Dashboard figures live here rather than in Prefs: they are a cache of the
     // server's answer, and stale money on screen is worse than none.
@@ -65,13 +75,34 @@ class MainActivity : ComponentActivity() {
         setContent {
             SalioTheme {
                 val state = home
-                if (signedIn && state != null && showPayments) {
+                if (signedIn && state != null && screen == Screen.PAYMENTS) {
                     PaymentsScreen(
                         s = payments,
-                        onBack = { showPayments = false },
+                        onBack = { screen = Screen.HOME },
                         onRetry = { loadPayments(1, payments.unmatchedOnly) },
                         onLoadMore = { loadPayments(payments.page + 1, payments.unmatchedOnly) },
                         onFilter = { only -> loadPayments(1, only) },
+                    )
+                } else if (signedIn && state != null && screen == Screen.PEOPLE) {
+                    PeopleScreen(
+                        s = people,
+                        onBack = { screen = Screen.HOME },
+                        onRetry = ::loadPeople,
+                        onSave = ::savePerson,
+                        onSetExpected = ::setExpected,
+                        onDelete = ::deletePerson,
+                    )
+                } else if (signedIn && state != null && screen == Screen.BILLING) {
+                    BillingScreen(
+                        s = billing,
+                        onBack = { screen = Screen.HOME },
+                        onRetry = ::loadBilling,
+                        onPay = ::startPush,
+                        onDismissWatch = {
+                            watchId = null
+                            billing = billing.copy(watchStatus = null, watchMessage = null, watchDetail = null)
+                            loadBilling()
+                        },
                     )
                 } else if (signedIn && state != null) {
                     HomeScreen(
@@ -84,9 +115,11 @@ class MainActivity : ComponentActivity() {
                         onSendTest = ::sendTest,
                         onSignOut = ::signOut,
                         onOpenPayments = {
-                            showPayments = true
+                            screen = Screen.PAYMENTS
                             if (payments.payments.isEmpty()) loadPayments(1, false)
                         },
+                        onOpenPeople = { screen = Screen.PEOPLE; loadPeople() },
+                        onOpenBilling = { screen = Screen.BILLING; loadBilling() },
                         onRetrySummary = ::loadSummary,
                     )
                 } else {
@@ -113,10 +146,11 @@ class MainActivity : ComponentActivity() {
         refresh()
     }
 
-    /** Back from Payments returns to Home rather than leaving the app. */
-    @Deprecated("Fine for two screens; revisit if navigation grows")
+    /** Back from any inner screen returns Home rather than leaving the app. */
+    @Deprecated("Fine at this size; revisit if navigation grows")
     override fun onBackPressed() {
-        if (showPayments) showPayments = false else @Suppress("DEPRECATION") super.onBackPressed()
+        if (screen != Screen.HOME) screen = Screen.HOME
+        else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     override fun onResume() {
@@ -169,8 +203,11 @@ class MainActivity : ComponentActivity() {
         prefs.signOut()
         signedIn = false
         loginError = null
-        showPayments = false
+        screen = Screen.HOME
         payments = PaymentsState()
+        people = PeopleState()
+        billing = BillingState()
+        watchId = null
         tiles = emptyList()
         recent = emptyList()
         summaryError = null
@@ -191,7 +228,7 @@ class MainActivity : ComponentActivity() {
             prefs.signOut()
             signedIn = false
             loginError = failed.message
-            showPayments = false
+            screen = Screen.HOME
         }
         return true
     }
@@ -212,6 +249,8 @@ class MainActivity : ComponentActivity() {
                     prefs.businessName = r.value.businessName
                     prefs.categoryLabel = r.value.categoryLabel
                     prefs.subscriptionState = r.value.subscriptionState
+                    prefs.hasCustomers = r.value.hasCustomers
+                    prefs.termMany = r.value.termMany
                     summaryLoading = false
                     refresh()
                 }
@@ -220,6 +259,182 @@ class MainActivity : ComponentActivity() {
                     if (!handleAuthLoss(r)) summaryError = r.message
                     refresh()
                 }
+            }
+        }
+    }
+
+    /* -------------------------------------------------------------- People */
+
+    private fun loadPeople() {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        people = people.copy(loading = true, error = null)
+        thread {
+            when (val r = Api.people(prefs.baseUrl, token)) {
+                is Api.Outcome.Ok -> runOnUiThread {
+                    people = people.copy(
+                        people = r.value.people,
+                        termOne = r.value.termOne,
+                        termMany = r.value.termMany,
+                        hasExpected = r.value.hasExpected,
+                        expectedLabel = r.value.expectedLabel,
+                        month = r.value.month,
+                        loading = false, error = null,
+                    )
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    people = people.copy(loading = false, error = r.message)
+                    handleAuthLoss(r)
+                }
+            }
+        }
+    }
+
+    private fun savePerson(id: Int, name: String, phone: String, ref: String) {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        people = people.copy(saving = true)
+        thread {
+            val r = Api.savePerson(prefs.baseUrl, token, id, name, phone, ref)
+            runOnUiThread {
+                people = people.copy(saving = false)
+                if (r is Api.Outcome.Failed) { toast(r.message); handleAuthLoss(r) }
+                // Reload either way: a save may have swept up existing payments,
+                // which changes totals this screen shows.
+                loadPeople()
+                loadSummary()
+            }
+        }
+    }
+
+    private fun setExpected(id: Int, amount: Double) {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        thread {
+            val r = Api.setExpected(prefs.baseUrl, token, id, amount)
+            runOnUiThread {
+                if (r is Api.Outcome.Failed) toast(r.message)
+                loadPeople()
+                loadSummary()   // arrears tiles move with it
+            }
+        }
+    }
+
+    private fun deletePerson(id: Int) {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        thread {
+            val r = Api.deletePerson(prefs.baseUrl, token, id)
+            runOnUiThread {
+                if (r is Api.Outcome.Failed) toast(r.message)
+                else toast("Deleted. Their payments are kept, unmatched.")
+                loadPeople()
+                loadSummary()
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------- Billing */
+
+    private fun loadBilling() {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        billing = billing.copy(loading = true, error = null)
+        thread {
+            when (val r = Api.billing(prefs.baseUrl, token)) {
+                is Api.Outcome.Ok -> runOnUiThread {
+                    val b = r.value
+                    billing = billing.copy(
+                        loading = false, error = null,
+                        isOwner = b.isOwner, canPay = b.canPay,
+                        price = b.price, periodDays = b.periodDays,
+                        phone = b.phone ?: prefs.accountEmail.let { "" },
+                        state = b.state, daysLeft = b.daysLeft,
+                        history = b.history,
+                    )
+                    prefs.subscriptionState = b.state
+                    prefs.subscriptionDaysLeft = b.daysLeft
+                    // A payment settled by the reconciliation sweep deserves
+                    // saying out loud, or the extra days look like a glitch.
+                    if (b.settledNow > 0) toast("An earlier payment has been confirmed — access extended.")
+                    refresh()
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    billing = billing.copy(loading = false, error = r.message)
+                    handleAuthLoss(r)
+                }
+            }
+        }
+    }
+
+    private fun startPush(phone: String, months: Int) {
+        val token = prefs.appToken
+        if (token.isBlank()) return
+        billing = billing.copy(paying = true, watchStatus = null, watchDetail = null)
+        thread {
+            when (val r = Api.startPush(prefs.baseUrl, token, phone, months)) {
+                is Api.Outcome.Ok -> {
+                    watchId = r.value.id
+                    runOnUiThread {
+                        billing = billing.copy(
+                            paying = false,
+                            watchMessage = r.value.message,
+                            watchStatus = "pending",
+                        )
+                    }
+                    pollPush(r.value.id)
+                }
+                is Api.Outcome.Failed -> runOnUiThread {
+                    billing = billing.copy(paying = false, error = r.message)
+                    handleAuthLoss(r)
+                }
+            }
+        }
+    }
+
+    /**
+     * Watch a push until it settles. After the first half-minute we start
+     * asking Safaricom directly: on a handset the result callback frequently
+     * never reaches the server, and the person is holding their phone waiting
+     * to be told what happened.
+     */
+    private fun pollPush(id: Int) {
+        thread {
+            var tries = 0
+            while (tries < 24 && watchId == id) {
+                Thread.sleep(5000)
+                tries++
+                val deep = tries > 6
+                when (val r = Api.checkPush(prefs.baseUrl, prefs.appToken, id, deep)) {
+                    is Api.Outcome.Ok -> {
+                        val st = r.value
+                        if (st.status == "paid" || st.status == "failed") {
+                            runOnUiThread {
+                                billing = billing.copy(
+                                    watchStatus = st.status,
+                                    watchDetail = st.detail,
+                                    state = st.state,
+                                    daysLeft = st.daysLeft,
+                                )
+                                prefs.subscriptionState = st.state
+                                prefs.subscriptionDaysLeft = st.daysLeft
+                                refresh()
+                            }
+                            return@thread
+                        }
+                    }
+                    // A blip mid-poll is not worth abandoning the payment over.
+                    is Api.Outcome.Failed -> if (r.code == 401) return@thread
+                }
+            }
+            // Ran out of patience rather than got an answer: say so honestly
+            // instead of implying the payment failed.
+            if (watchId == id) runOnUiThread {
+                billing = billing.copy(
+                    watchStatus = "failed",
+                    watchDetail = "We did not get confirmation in time. If you completed the " +
+                                  "payment it will appear shortly — reopen this screen to check.",
+                )
             }
         }
     }
@@ -373,6 +588,10 @@ class MainActivity : ComponentActivity() {
             log = prefs.logLines(),
             subscriptionState = prefs.subscriptionState,
             subscriptionDaysLeft = prefs.subscriptionDaysLeft,
+            // The server decides whether this business keeps a list of people;
+            // once known it is remembered, so Home does not flicker on resume.
+            hasCustomers = prefs.hasCustomers,
+            termMany = prefs.termMany,
             tiles = tiles,
             recent = recent,
             summaryLoading = summaryLoading,

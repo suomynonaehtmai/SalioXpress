@@ -59,6 +59,8 @@ object Api {
         val connected: Boolean,
         val receivedCount: Int,
         val subscriptionState: String,
+        /** Whether this business keeps a list of people, per its category. */
+        val hasCustomers: Boolean,
     )
 
     data class Page(
@@ -69,6 +71,56 @@ object Api {
         val matching: Boolean,
         val termOne: String,
     )
+
+    data class Person(
+        val id: Int,
+        val name: String,
+        val phone: String?,
+        val accountRef: String?,
+        val payments: Int,
+        val total: Double,
+        val paidThisMonth: Double,
+        /** Null when nothing is expected of them, which is not the same as zero. */
+        val expected: Double?,
+        val balance: Double?,
+        val settled: Boolean?,
+    )
+
+    data class People(
+        val people: List<Person>,
+        val termOne: String,
+        val termMany: String,
+        val hasExpected: Boolean,
+        val expectedLabel: String,
+        val month: String,
+    )
+
+    data class Billing(
+        val isOwner: Boolean,
+        val canPay: Boolean,
+        val price: Double,
+        val periodDays: Int,
+        val phone: String?,
+        val state: String,
+        val daysLeft: Int,
+        val until: String?,
+        val settledNow: Int,
+        val history: List<BillingPayment>,
+    )
+
+    data class BillingPayment(
+        val id: Int,
+        val date: String,
+        val amount: Double,
+        val status: String,
+        val method: String,
+        val receipt: String?,
+    )
+
+    /** A started STK push, waiting on the payer's PIN. */
+    data class PushStarted(val id: Int, val amount: Double, val message: String)
+
+    data class PushStatus(val status: String, val detail: String, val state: String, val daysLeft: Int)
 
     /** Success, or a message fit to show the user. [code] is the HTTP status. */
     sealed class Outcome<out T> {
@@ -214,8 +266,112 @@ object Api {
                 connected = j.optJSONObject("automation")?.optBoolean("connected") ?: false,
                 receivedCount = j.optJSONObject("automation")?.optInt("received") ?: 0,
                 subscriptionState = j.optJSONObject("subscription")?.optString("state") ?: "",
+                hasCustomers = j.optJSONObject("modules")?.optBoolean("customers") ?: false,
             )
         }
+
+    /* -------------------------------------------------------------- People */
+
+    fun people(baseUrl: String, token: String): Outcome<People> =
+        handle(request("$baseUrl/api_customers.php", token, null)) { j ->
+            val arr = j.optJSONArray("people")
+            People(
+                people = (0 until (arr?.length() ?: 0)).map { i ->
+                    val p = arr!!.getJSONObject(i)
+                    Person(
+                        id = p.optInt("id"),
+                        name = p.optString("name"),
+                        phone = p.optString("phone").takeIf { it.isNotBlank() && it != "null" },
+                        accountRef = p.optString("account_ref").takeIf { it.isNotBlank() && it != "null" },
+                        payments = p.optInt("payments"),
+                        total = p.optDouble("total", 0.0),
+                        paidThisMonth = p.optDouble("paid_this_month", 0.0),
+                        // isNull matters: absent means "nothing expected", which
+                        // must not collapse into an expectation of zero.
+                        expected = if (p.isNull("expected")) null else p.optDouble("expected"),
+                        balance = if (p.isNull("balance")) null else p.optDouble("balance"),
+                        settled = if (p.isNull("settled")) null else p.optBoolean("settled"),
+                    )
+                },
+                termOne = j.optString("term_one", "Customer"),
+                termMany = j.optString("term_many", "Customers"),
+                hasExpected = j.optBoolean("has_expected"),
+                expectedLabel = j.optString("expected_label", "Expected"),
+                month = j.optString("month"),
+            )
+        }
+
+    fun savePerson(
+        baseUrl: String, token: String,
+        id: Int, name: String, phone: String, accountRef: String,
+    ): Outcome<Int> {
+        val body = JSONObject()
+            .put("action", "save").put("id", id)
+            .put("name", name).put("phone", phone).put("account_ref", accountRef)
+        return handle(request("$baseUrl/api_customers.php", token, body)) { it.optInt("id") }
+    }
+
+    fun setExpected(baseUrl: String, token: String, customerId: Int, amount: Double): Outcome<Unit> {
+        val body = JSONObject()
+            .put("action", "expect").put("customer_id", customerId).put("amount", amount)
+        return handle(request("$baseUrl/api_customers.php", token, body)) { }
+    }
+
+    fun deletePerson(baseUrl: String, token: String, id: Int): Outcome<Unit> {
+        val body = JSONObject().put("action", "delete").put("id", id)
+        return handle(request("$baseUrl/api_customers.php", token, body)) { }
+    }
+
+    /* ------------------------------------------------------------- Billing */
+
+    fun billing(baseUrl: String, token: String): Outcome<Billing> =
+        handle(request("$baseUrl/api_billing.php", token, null)) { j ->
+            val sub = j.optJSONObject("subscription")
+            val arr = j.optJSONArray("history")
+            Billing(
+                isOwner = j.optBoolean("is_owner"),
+                canPay = j.optBoolean("can_pay"),
+                price = j.optDouble("price", 0.0),
+                periodDays = j.optInt("period_days", 30),
+                phone = j.optString("phone").takeIf { it.isNotBlank() && it != "null" },
+                state = sub?.optString("state") ?: "",
+                daysLeft = if (sub == null || sub.isNull("days_left")) -1 else sub.optInt("days_left"),
+                until = sub?.optString("until")?.takeIf { it.isNotBlank() && it != "null" },
+                settledNow = j.optInt("settled_now"),
+                history = (0 until (arr?.length() ?: 0)).map { i ->
+                    val p = arr!!.getJSONObject(i)
+                    BillingPayment(
+                        id = p.optInt("id"),
+                        date = p.optString("date"),
+                        amount = p.optDouble("amount", 0.0),
+                        status = p.optString("status"),
+                        method = p.optString("method"),
+                        receipt = p.optString("receipt").takeIf { it.isNotBlank() && it != "null" },
+                    )
+                },
+            )
+        }
+
+    fun startPush(baseUrl: String, token: String, phone: String, months: Int): Outcome<PushStarted> {
+        val body = JSONObject().put("action", "pay").put("phone", phone).put("months", months)
+        return handle(request("$baseUrl/api_billing.php", token, body)) { j ->
+            PushStarted(j.optInt("id"), j.optDouble("amount", 0.0), j.optString("message"))
+        }
+    }
+
+    /** [deep] additionally asks Safaricom, for when the callback never arrives. */
+    fun checkPush(baseUrl: String, token: String, id: Int, deep: Boolean): Outcome<PushStatus> {
+        val body = JSONObject().put("action", "check").put("id", id).put("deep", deep)
+        return handle(request("$baseUrl/api_billing.php", token, body)) { j ->
+            val sub = j.optJSONObject("subscription")
+            PushStatus(
+                status = j.optString("status"),
+                detail = j.optString("detail"),
+                state = sub?.optString("state") ?: "",
+                daysLeft = if (sub == null || sub.isNull("days_left")) -1 else sub.optInt("days_left"),
+            )
+        }
+    }
 
     fun transactions(baseUrl: String, token: String, page: Int, unmatchedOnly: Boolean): Outcome<Page> {
         val url = "$baseUrl/api_transactions.php?page=$page" +

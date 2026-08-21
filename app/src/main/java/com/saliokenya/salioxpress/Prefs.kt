@@ -48,6 +48,11 @@ class Prefs(context: Context) {
         get() = sp.getString("term_many", "Customers") ?: "Customers"
         set(v) = sp.edit().putString("term_many", v).apply()
 
+    /** Whether the account keeps a customer list, per its category. */
+    var hasCustomers: Boolean
+        get() = sp.getBoolean("has_customers", false)
+        set(v) = sp.edit().putBoolean("has_customers", v).apply()
+
     var subscriptionState: String
         get() = sp.getString("sub_state", "") ?: ""
         set(v) = sp.edit().putString("sub_state", v).apply()

@@ -38,6 +38,9 @@ data class HomeState(
     val recent: List<Api.Payment> = emptyList(),
     val summaryLoading: Boolean = false,
     val summaryError: String? = null,
+    /** Whether this business keeps a list of people at all. */
+    val hasCustomers: Boolean = false,
+    val termMany: String = "Customers",
 )
 
 @Composable
@@ -51,6 +54,8 @@ fun HomeScreen(
     onSendTest: () -> Unit,
     onSignOut: () -> Unit,
     onOpenPayments: () -> Unit,
+    onOpenPeople: () -> Unit,
+    onOpenBilling: () -> Unit,
     onRetrySummary: () -> Unit,
 ) {
     Column(
@@ -99,6 +104,37 @@ fun HomeScreen(
 
         Spacer(Modifier.height(12.dp))
         MoneySection(s, onOpenPayments, onRetrySummary)
+
+        // Only offered where the business actually keeps a list of people —
+        // a shop would land on a screen it has no use for.
+        if (s.hasCustomers) {
+            Spacer(Modifier.height(12.dp))
+            Section(s.termMany) {
+                Text("Who pays you, and what each one owes.", fontSize = 13.sp, color = Muted)
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = onOpenPeople, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open ${s.termMany.lowercase()}")
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Section("Subscription") {
+            Text(
+                when {
+                    s.subscriptionState == "expired" -> "Your subscription has ended."
+                    s.subscriptionDaysLeft in 0..7 -> "Ends in ${s.subscriptionDaysLeft} days."
+                    s.subscriptionState == "trial" -> "Free trial running."
+                    else -> "Active."
+                },
+                fontSize = 13.sp,
+                color = if (s.subscriptionState == "expired") Red else Muted,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = onOpenBilling, modifier = Modifier.fillMaxWidth()) {
+                Text(if (s.subscriptionState == "expired") "Renew now" else "Manage subscription")
+            }
+        }
 
         Spacer(Modifier.height(12.dp))
         Section("Which SIM to record") {

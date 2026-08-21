@@ -1,0 +1,10 @@
+# gradlew runs on the Linux CI runner. If it is ever checked out with CRLF the
+# build dies with "bad interpreter: /bin/sh^M", which reads like anything but a
+# line-ending problem — so pin it rather than rely on core.autocrlf.
+gradlew text eol=lf
+*.sh    text eol=lf
+
+# Binary; never let git touch it.
+gradle/wrapper/gradle-wrapper.jar binary
+*.jks   binary
+*.apk   binary
